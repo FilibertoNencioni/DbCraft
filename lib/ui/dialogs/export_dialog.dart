@@ -91,6 +91,19 @@ Stream<List<List<Object?>>> streamQuery(
   }
 }
 
+/// Which rows the export writes.
+enum _Rows {
+  /// The rows in the grid, filters applied.
+  loaded,
+
+  /// The rows in the grid plus the ones still unread on the open cursor,
+  /// read into the grid without running the query again.
+  remaining,
+
+  /// Every row, running the query again on a new session.
+  rerun,
+}
+
 /// One result set or table offered by the export dialog.
 class _ExportSource {
   _ExportSource({
@@ -106,6 +119,7 @@ class _ExportSource {
     this.catalog,
     this.resultSetIndex = 0,
     this.dataFilter,
+    this.model,
   });
 
   factory _ExportSource.result(ResultSetModel m, {String? title}) {
@@ -123,8 +137,15 @@ class _ExportSource {
       catalog: table?.catalog ?? m.catalog,
       resultSetIndex: m.resultSetIndex,
       dataFilter: m.dataFilter,
+      model: m,
     );
   }
+
+  /// Grid the rows come from, for results (null for a table export).
+  final ResultSetModel? model;
+
+  /// True when the unread rows can be read from the grid's open cursor.
+  bool get canContinue => model?.canFetchRemaining ?? false;
 
   /// Tab title or table name: names the file.
   final String title;
@@ -167,7 +188,11 @@ class _ExportDialogState extends State<_ExportDialog> {
     tableName: _single.qualifiedName,
     dialect: widget.connection.dialect,
   );
-  late bool _allRows = widget.sources.any((s) => s.loadedRows == null || s.hasMore);
+  late _Rows _rows = widget.sources.any((s) => s.canContinue)
+      ? _Rows.remaining
+      : widget.sources.any((s) => s.loadedRows == null || s.hasMore)
+      ? _Rows.rerun
+      : _Rows.loaded;
   late final Set<int> _selected = {for (var i = 0; i < widget.sources.length; i++) i};
   late final _delimiter = TextEditingController(text: _o.delimiter);
   late final _nullText = TextEditingController(text: _o.nullText);
@@ -197,8 +222,13 @@ class _ExportDialogState extends State<_ExportDialog> {
   }
 
   Stream<List<List<Object?>>> _source(_ExportSource s) {
-    if (!_allRows && s.loadedRows != null) {
-      return Stream.value(s.loadedRows!());
+    final loaded = s.loadedRows;
+    if (loaded != null) {
+      if (_rows == _Rows.loaded) return Stream.value(loaded());
+      final m = s.model;
+      // Nothing left to read: the grid already has every row.
+      if (_rows == _Rows.remaining && m != null && !m.hasMore) return Stream.value(loaded());
+      if (_rows == _Rows.remaining && m != null && m.canFetchRemaining) return _remaining(m, loaded);
     }
     return streamQuery(
       widget.connection,
@@ -212,6 +242,19 @@ class _ExportDialogState extends State<_ExportDialog> {
       if (mounted) setState(() {});
       return p;
     });
+  }
+
+  /// Reads the rows still pending on [m]'s cursor into the grid, then yields
+  /// the grid rows (filters applied, as for [_Rows.loaded]).
+  Stream<List<List<Object?>>> _remaining(ResultSetModel m, List<List<Object?>> Function() loaded) async* {
+    final base = _exported;
+    await m.fetchRemaining(
+      onProgress: (read) {
+        _exported = base + read;
+        if (mounted) setState(() {});
+      },
+    );
+    yield loaded();
   }
 
   Future<void> _toFile() => _multi ? _toFolder() : _toSingleFile();
@@ -375,13 +418,21 @@ class _ExportDialogState extends State<_ExportDialog> {
                   label: 'Righe',
                   child: Align(
                     alignment: AlignmentDirectional.centerStart,
-                    child: MacRadioGroup<bool>(
-                      value: _allRows,
+                    child: MacRadioGroup<_Rows>(
+                      value: _rows,
                       items: [
-                        (false, 'Solo righe caricate / filtrate', null),
-                        (true, _multi ? 'Tutte le righe (riesegue le query)' : 'Tutte le righe (riesegue la query)', null),
+                        (_Rows.loaded, 'Solo righe caricate / filtrate', null),
+                        if (widget.sources.any((s) => s.canContinue))
+                          (
+                            _Rows.remaining,
+                            'Tutte le righe, continuando la lettura',
+                            widget.sources.any((s) => s.hasMore && !s.canContinue)
+                                ? 'Senza rieseguire le query dove possibile; le righe lette restano nella griglia'
+                                : 'Senza rieseguire ${_multi ? 'le query' : 'la query'}; le righe lette restano nella griglia',
+                          ),
+                        (_Rows.rerun, _multi ? 'Tutte le righe (riesegue le query)' : 'Tutte le righe (riesegue la query)', null),
                       ],
-                      onChanged: _running ? null : (v) => setState(() => _allRows = v),
+                      onChanged: _running ? null : (v) => setState(() => _rows = v),
                     ),
                   ),
                 ),

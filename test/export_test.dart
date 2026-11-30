@@ -2,6 +2,7 @@ import 'package:dbcraft/drivers/db_session.dart';
 import 'package:dbcraft/model/connection_config.dart';
 import 'package:dbcraft/odbc/odbc_types.dart';
 import 'package:dbcraft/state/db_connection.dart';
+import 'package:dbcraft/state/result_set_model.dart';
 import 'package:dbcraft/ui/dialogs/export_dialog.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -13,6 +14,10 @@ class _MultiResultSession implements DbSession {
   final List<List<List<Object?>>> sets;
   final int pageSize;
   bool closed = false;
+  int executes = 0;
+
+  /// Makes fetchMore fail (a cursor lost with the connection).
+  bool failFetch = false;
 
   // cursor id → (result set index, next row offset)
   final _cursors = <int, (int, int)>{};
@@ -45,10 +50,14 @@ class _MultiResultSession implements DbSession {
     List<Object?> params = const [],
     int fetchSize = 200,
     int queryTimeoutSec = 0,
-  }) async => _page(_next++, 0, 0, pageSize);
+  }) async {
+    executes++;
+    return _page(_next++, 0, 0, pageSize);
+  }
 
   @override
   Future<ResultPage> fetchMore(int cursorId, int count) async {
+    if (failFetch) throw Exception('cursore perso');
     final (set, offset) = _cursors[cursorId]!;
     return _page(cursorId, set, offset, count == 0 ? 1 << 30 : pageSize);
   }
@@ -101,6 +110,38 @@ void main() {
     test('a result set that no longer exists is an error, not the wrong rows', () async {
       await expectLater(read(2), throwsA(isA<Exception>()));
       expect(session.closed, isTrue);
+    });
+  });
+
+  group('ResultSetModel.fetchRemaining', () {
+    late _MultiResultSession session;
+    late ResultSetModel m;
+
+    setUp(() async {
+      session = _MultiResultSession([
+        [[1], [2], [3], [4], [5]],
+      ]);
+      final dc = DbConnection(ConnectionConfig(id: 'grid', name: 'grid'))..main = session;
+      m = ResultSetModel(connection: dc, first: await session.execute('SELECT v'), sql: 'SELECT v');
+    });
+
+    test('reads the rest from the open cursor without running the query again', () async {
+      expect(m.canFetchRemaining, isTrue);
+      final progress = <int>[];
+      await m.fetchRemaining(onProgress: progress.add);
+      expect(m.rows.map((r) => r.values.single), [1, 2, 3, 4, 5]);
+      expect(m.hasMore, isFalse);
+      expect(m.canFetchRemaining, isFalse);
+      expect(progress, [2, 3]);
+      expect(session.executes, 1);
+    });
+
+    test('a failing page throws and keeps the rows read so far', () async {
+      session.failFetch = true;
+      await expectLater(m.fetchRemaining(), throwsA(isA<Exception>()));
+      expect(m.rows.map((r) => r.values.single), [1, 2]);
+      expect(m.hasMore, isFalse);
+      expect(m.error, contains('cursore perso'));
     });
   });
 

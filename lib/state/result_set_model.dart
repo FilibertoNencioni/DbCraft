@@ -97,14 +97,38 @@ class ResultSetModel extends ChangeNotifier {
   // Paging
   // -------------------------------------------------------------------------
 
-  Future<void> fetchNext({int? count}) async {
+  Future<void> fetchNext({int? count}) => _fetch(count ?? fetchSize, rethrowErrors: false);
+
+  Future<void> fetchAll() => fetchNext(count: 0);
+
+  /// True when the rows still unread can be read from the open cursor,
+  /// without running [sql] again.
+  bool get canFetchRemaining => hasMore && _cursorId != null && connection.main != null;
+
+  /// Reads every row still pending on the open cursor, [pageSize] at a
+  /// time, into the grid (no re-execution). [onProgress] gets the rows read
+  /// so far. A failing page throws; the rows read until then stay.
+  Future<void> fetchRemaining({int pageSize = 2000, void Function(int read)? onProgress}) async {
+    final start = rows.length;
+    while (canFetchRemaining) {
+      if (loading) {
+        // A page asked for by the grid is still arriving.
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        continue;
+      }
+      await _fetch(pageSize, rethrowErrors: true);
+      onProgress?.call(rows.length - start);
+    }
+  }
+
+  Future<void> _fetch(int count, {required bool rethrowErrors}) async {
     final id = _cursorId;
     final s = connection.main;
     if (id == null || !hasMore || loading || s == null) return;
     loading = true;
     notifyListeners();
     try {
-      final p = await s.fetchMore(id, count ?? fetchSize);
+      final p = await s.fetchMore(id, count);
       rows.addAll(p.rows.map(ResultRow.new));
       hasMore = p.hasMore;
       hasNextResultSet = p.hasNextResultSet;
@@ -115,13 +139,12 @@ class ResultSetModel extends ChangeNotifier {
       error = e.toString();
       hasMore = false;
       _cursorId = null;
+      if (rethrowErrors) rethrow;
     } finally {
       loading = false;
       notifyListeners();
     }
   }
-
-  Future<void> fetchAll() => fetchNext(count: 0);
 
   /// The rows still unread are given up (the batch moves on): what was read
   /// stays, nothing more can be loaded.
